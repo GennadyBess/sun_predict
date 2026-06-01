@@ -20,11 +20,33 @@ CONFIG = {
 }
 
 
+class FakeMQTT:
+    def publish(self, topic, payload):
+        print(f"[FAKE MQTT] {topic} -> {payload}")
+
+    def loop_start(self):
+        pass
+
+    def loop_stop(self):
+        pass
+
+    def disconnect(self):
+        pass
+
+
 def init_mqtt(cfg):
-    client = mqtt.Client()
-    client.connect(cfg["mqtt_host"], cfg["mqtt_port"], 60)
-    client.loop_start()
-    return client
+    try:
+        client = mqtt.Client()
+        client.connect(cfg["mqtt_host"], cfg["mqtt_port"], 60)
+        client.loop_start()
+        print("[MQTT] Connected")
+        return client
+
+    except Exception as e:
+        print(f"[MQTT] connection failed: {e}")
+        print("[MQTT] switching to FakeMQTT")
+
+        return FakeMQTT()
 
 
 def publish_state(client, topic, state, last_sent):
@@ -37,18 +59,30 @@ def publish_state(client, topic, state, last_sent):
 
 def get_adaptive_mask(gray, percentile):
     threshold = np.percentile(gray, percentile)
-    _, mask = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)
+
+    _, mask = cv2.threshold(
+        gray,
+        threshold,
+        255,
+        cv2.THRESH_BINARY
+    )
 
     kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        kernel
+    )
 
     return mask
 
 
 def extract_sun_candidates(mask, min_area, max_area):
     contours, _ = cv2.findContours(
-        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
     )
 
     candidates = []
@@ -58,7 +92,13 @@ def extract_sun_candidates(mask, min_area, max_area):
 
         if min_area < area < max_area:
             (x, y), r = cv2.minEnclosingCircle(c)
-            candidates.append((int(x), int(y), int(r)))
+
+            candidates.append({
+                "x": int(x),
+                "y": int(y),
+                "r": int(r),
+                "area": area
+            })
 
     return candidates
 
@@ -70,7 +110,13 @@ def is_stable(history, threshold):
     xs = [p[0] for p in history]
     ys = [p[1] for p in history]
 
-    return np.std(xs) < threshold and np.std(ys) < threshold
+    std_x = np.std(xs)
+    std_y = np.std(ys)
+
+    return (
+        std_x < threshold and
+        std_y < threshold
+    )
 
 
 def update_confidence(found, stable, confidence):
@@ -87,8 +133,9 @@ def decide_state(confidence, threshold):
 
 
 def process_video(path, cfg):
-    cap = cv2.VideoCapture(path)
 
+    cap = cv2.VideoCapture(path)
+    
     mqtt_client = init_mqtt(cfg)
 
     last_centers = []
@@ -99,40 +146,105 @@ def process_video(path, cfg):
 
     while True:
         ok, frame = cap.read()
+
         if not ok:
             break
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2GRAY
+        )
 
-        mask = get_adaptive_mask(gray, cfg["brightness_percentile"])
-        candidates = extract_sun_candidates(mask, cfg["min_area"], cfg["max_area"])
+        mask = get_adaptive_mask(
+            gray,
+            cfg["brightness_percentile"]
+        )
+
+        candidates = extract_sun_candidates(
+            mask,
+            cfg["min_area"],
+            cfg["max_area"]
+        )
 
         found = False
 
         if candidates:
-            x, y, r = candidates[0] 
+
+            best = max(
+                candidates,
+                key=lambda c: c["area"]
+            )
+
+            x = best["x"]
+            y = best["y"]
+            r = best["r"]
+
             found = True
 
             last_centers.append((x, y))
+
             if len(last_centers) > cfg["history_size"]:
                 last_centers.pop(0)
 
-            cv2.circle(frame, (x, y), r, (0, 255, 0), 3)
+            cv2.circle(
+                frame,
+                (x, y),
+                r,
+                (0, 255, 0),
+                3
+            )
 
-        stable = is_stable(last_centers, cfg["stable_std_threshold"])
-        confidence = update_confidence(found, stable, confidence)
+        stable = is_stable(
+            last_centers,
+            cfg["stable_std_threshold"]
+        )
 
-        cv2.imshow("Sun Detector (modular)", frame)
+        confidence = update_confidence(
+            found,
+            stable,
+            confidence
+        )
+  
+        color = (0, 255, 0) if found else (0, 0, 255)
 
-        if cv2.waitKey(1) & 0xFF == ord('q'):
+        cv2.putText(
+            frame,
+            f"found: {found}",
+            (20, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            color,
+            2
+        )
+
+        if found:
+            cv2.putText(
+                frame,
+                f"x={x} y={y} r={r}",
+                (20, 150),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2
+            )
+        cv2.imshow("Video", frame)
+        confidence = update_confidence(
+            found,
+            stable,
+            confidence
+        )
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 
         frame_counter += 1
 
         if frame_counter % cfg["decision_window"] == 0:
-            state = decide_state(confidence, cfg["confidence_threshold"])
 
-            print(f"[STATE] {state} (confidence={confidence:.2f})")
+            state = decide_state(
+                confidence,
+                cfg["confidence_threshold"]
+            )
 
             last_sent = publish_state(
                 mqtt_client,
@@ -149,4 +261,8 @@ def process_video(path, cfg):
 
 
 if __name__ == "__main__":
-    process_video("video//test1.mp4", CONFIG)
+    
+    process_video(
+        "video/test1.mp4",
+        CONFIG
+    )
