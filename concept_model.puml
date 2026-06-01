@@ -1,0 +1,51 @@
+@startuml concept_model
+
+package "Client Application" {
+    class App {
+        - unique_ptr<ARecogniser> recogniser
+        - unique_ptr<ASendler> sendler
+        + run() : int
+    }
+
+    interface ARecogniser {
+        + {abstract} recognize(cv::Mat image)
+        + {abstract} getSun() : cv::Rect
+    }
+
+    class FooRecognizer {
+        + recognize(cv::Mat image)
+    }
+
+    interface ASendler {
+        + {abstract} send(string msg) : std::string
+    }
+
+    class FooSendler {
+        + send(string msg) : std::string
+    }
+}
+
+package "Remote Server" {
+    class EngineStateMachine {
+        - State state
+        + process_event(start_command)
+        + process_event(stop_command)
+        + get_status_string() : std::string
+    }
+
+    enum State <<enum>> {
+        STOPPED
+        RUNNING
+    }
+}
+
+' Связи реализации
+ARecogniser <|-- FooRecognizer
+ASendler <|-- FooSendler
+
+' Связи владения
+App o--> ARecogniser
+App o--> ASendler
+
+
+@enduml
